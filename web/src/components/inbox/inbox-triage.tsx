@@ -229,6 +229,8 @@ export function InboxTriage({
   const visible = capped ? ordered.slice(0, BATCH) : ordered;
   const hiddenCount = hidden.length;
   const listTopRef = useRef<HTMLDivElement>(null);
+  // Set by keyboard navigation only; clamp-driven cursor changes leave it false.
+  const scrollToCursor = useRef(false);
 
   useEffect(() => {
     setShowAll(false);
@@ -240,10 +242,13 @@ export function InboxTriage({
     listTopRef.current?.scrollIntoView({ block: "nearest" });
   }, [within, sources, seniorities]);
   useEffect(() => {
+    // A clamp after filtering must not scroll the page away from the filters.
+    scrollToCursor.current = false;
     setCursor((index) => (visible.length === 0 ? -1 : index < 0 ? index : Math.min(index, visible.length - 1)));
   }, [visible.length]);
   useEffect(() => {
-    if (cursor < 0) return;
+    if (cursor < 0 || !scrollToCursor.current) return;
+    scrollToCursor.current = false;
     document.querySelector(`[data-triage-index="${cursor}"]`)?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
@@ -388,6 +393,7 @@ export function InboxTriage({
           setShowAll(true);
           return;
         }
+        scrollToCursor.current = true;
         setCursor((index) => moveCursor(index, current.visible.length, delta));
         return;
       }
@@ -401,6 +407,7 @@ export function InboxTriage({
       if (current.cursor < 0) {
         if (current.visible.length === 0) return;
         event.preventDefault();
+        scrollToCursor.current = true;
         setCursor(0);
         return;
       }
@@ -411,11 +418,13 @@ export function InboxTriage({
       if (command === "save") {
         if (!canScoreInboxJob(current.scoreByUrl.get(row.job.url))) return;
         current.save(row.job);
+        scrollToCursor.current = true;
         setCursor(moveCursor(index, current.visible.length, 1));
         return;
       }
       if (command === "skip") {
         current.skip(row.job);
+        scrollToCursor.current = true;
         setCursor(cursorAfterRemoval(index, index));
       }
     };
