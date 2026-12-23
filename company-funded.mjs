@@ -351,8 +351,36 @@ function cleanCompanyName(raw) {
   return s;
 }
 
+// The words that lead from the name to the verb belong to neither: "Lovable just raised", "Acme
+// has closed", "Perplexity wrapping talks to raise". Kept in the name, they made a second company
+// ("Lovable just" next to "Lovable"), whose sources and score were not added to the first.
+const LEAD_ADVERB = String.raw`(?:just|recently|reportedly|quietly|officially|finally)`;
+const LEAD_AUX = String.raw`(?:has|have|had|is|are|was|were)(?:\s+(?:${LEAD_ADVERB}|now|also|already|still)){0,3}`;
+const RAISE_TALKS = String.raw`(?:in\s+(?:(?:early|advanced|active|final|late(?:-stage)?|preliminary|exploratory|funding)\s+)?talks|near(?:s|ing)\s+(?:an?\s+)?deal|(?:wrapping|finali[sz]ing)(?:\s+up)?\s+(?:talks|(?:an?\s+)?deal))\s+to`;
+const RAISE_PLAN = String.raw`(?:trying|looking|planning|aiming|seeking|preparing|hoping|expected|poised|set|about|ready|plans|aims|seeks|looks|wants|hopes|expects|prepares)\s+to`;
+const NAME_TO_VERB_RE = new RegExp(String.raw`\s+(?:(?:${LEAD_AUX}|${LEAD_ADVERB}(?:\s+${LEAD_ADVERB}){0,2})\s+(?=(?:raised|landed|secured|closed|nabbed|bagged|announced|got|received|hit|reached|valued)\b)|(?:${LEAD_AUX}\s+)?(?:${LEAD_ADVERB}\s+)?(?:${RAISE_TALKS}|${RAISE_PLAN})\s+(?=(?:raise|hit|reach)\b)|as\s+it\s+(?=(?:raises|lands|secures|closes|nabs|bags|announces|gets|receives|hits|reaches)\b))`, 'i');
+const IN_TALKS_RE = new RegExp(String.raw`^(.+?)(?:\s+${LEAD_AUX})?(\s+${LEAD_ADVERB})?\s+${RAISE_TALKS}\s+(raise)\b`, 'i');
+
+// A plan or talks to raise something that is not funding: "in advanced talks to raise wages",
+// "plans to raise $15 minimum wage". The words up to the funding noun or the amount may not
+// start another clause ("raise wages after $50M round", "raise wages as funding dries up").
+const RAISE_WORDS = String.raw`(?:\s+(?!(?:after|although|amid|and|because|before|but|despite|following|for|if|on|once|since|though|to(?!\s+(?:(?:about|almost|another|around|nearly|over|roughly)\s+)?[$€£\d])|until|when|while|with|(?<!\b(?:much|high|many|little)\s)as(?!\s+(?:much|high|many|little)\b))\b)[^\s$€£,;:]+){0,5}`;
+// A comma may part two modifiers ("new, non-dilutive funding"), but not a new verb ("prices, closes
+// $50M round").
+const FUNDING_OBJECT = String.raw`${RAISE_WORDS}(?:,\s+(?![\w-]*s\b)[\w-]+)?\s+(?:[$€£]?\d[\d.,]*\s*(?:trillion|billion|million|bn|mn|[tbmk])\b|[$€£]\d{1,3}(?:,\d{3}){2,}|[$€£](?:\d{3},\d{3}|\d{6,})\b|(?:funding|funds?|round|series\s+[a-h]|seed|pre-seed|capital|money|cash|financing|investment|equity|debt|valuation)\b)`;
+const OTHER_RAISE_RE = new RegExp(String.raw`(?:\s+${LEAD_AUX})?(?:\s+${LEAD_ADVERB})?\s+(?:in\s+(?:[\w-]+\s+){0,2}talks\s+to|${RAISE_TALKS}|${RAISE_PLAN})\s+raise\b(?!${FUNDING_OBJECT}|\s+(?:from|again)\b|\s*(?:$|[^\s\w$€£]))${RAISE_WORDS}`, 'i');
+
+// What is left of the lead-in words. "Eat Just raised $200M", "Eat Just plans to raise $200M": a
+// capital in front of a lower-case verb is still the name.
+function leadInLeft(words, verb) {
+  return /^\s+\p{Lu}/u.test(words) && /^\p{Ll}/u.test(verb) ? /^\s+\S+\s*/.exec(words)[0] : ' ';
+}
+const dropLeadIn = (title) => title.replace(NAME_TO_VERB_RE, (words, offset) => leadInLeft(words, title[offset + words.length]));
+const dropOtherRaise = (title) => title.replace(OTHER_RAISE_RE, (words) => leadInLeft(words, /raise/i.exec(words)[0]));
+
 export function extractCompanyFromFundingTitle(title) {
-  const t = stripPublisher(xmlText(title));
+  const headline = dropOtherRaise(stripPublisher(xmlText(title)));
+  const t = dropLeadIn(headline);
   if (/^(ask hn|tell hn|who is hiring|launch hn)\b/i.test(t)) return '';
 
   const patterns = [
@@ -366,14 +394,15 @@ export function extractCompanyFromFundingTitle(title) {
     /^(.+?)\s+(?:hits?|hit|reaches?|reached)\s+(?:a\s+)?\$[\d.,]+(?:\.\d+)?\s*(?:billion|million|bn|[bkmt])?\s+valuation\b/i,
     /^(.+?)\s+valued\s+at\s+\$[\d.,]+(?:\.\d+)?\s*(?:billion|million|bn|[bkmt])?\b/i,
     /^(.+?)\s+emerges? from stealth\b/i,
-    /^(.+?)\s+in\s+talks\s+to\s+raise\b/i,
   ];
 
   for (const re of patterns) {
     const match = t.match(re);
     if (match?.[1]) return cleanCompanyName(match[1]);
   }
-  return '';
+  // No amount and no round: "Kalshi in talks to raise money".
+  const [, name = '', adverb = '', verb = ''] = headline.match(IN_TALKS_RE) ?? [];
+  return cleanCompanyName(name + leadInLeft(adverb, verb));
 }
 
 export function extractFundingDetails(text) {
