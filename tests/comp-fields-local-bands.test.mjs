@@ -1,0 +1,72 @@
+// parseCompText next to pay periods in other languages: bands on separate lines
+// with different units are refused, a cadence label ("Mensuel:") names the period
+// of its figure, and a review phrase names none.
+// Run: node --test tests/comp-fields-local-bands.test.mjs
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { parseCompText } from '../lib/comp-fields.mjs';
+import { compensationPeriod } from '../providers/_salary-text.mjs';
+import { extractJdComp } from '../prescore.mjs';
+
+const range = (text) => {
+  const p = parseCompText(text);
+  return p && [p.min, p.max, p.currency, p.period];
+};
+
+test('a monthly and a yearly band on separate lines are not one range', () => {
+  // The second line was multiplied by 12 with the first: a maximum of 540,000.
+  for (const text of [
+    '£2,000 - £2,500 pcm\n£40,000 - £45,000 por año',
+    '€3.000 - €3.500 al mes\n€40.000 - €45.000 al año',
+    '€3.000 - €3.500 per month\n€40.000 - €45.000 brutto pro Jahr',
+    '€40.000 - €45.000 jährlich\n€3.000 - €3.500 monatlich',
+  ]) assert.equal(parseCompText(text), null, text);
+  // The same unit in two languages, or on one line only, is still one range.
+  assert.deepEqual(range('€40.000 - €45.000 al año\n€50.000 - €55.000 per year'), [40000, 55000, 'EUR', 'year']);
+  assert.deepEqual(range('€40.000 - €45.000 al año\n€50.000 - €55.000'), [40000, 55000, 'EUR', 'year']);
+});
+
+test('an annual word that is not the pay period of its band is no unit', () => {
+  for (const extra of ['with annual leave', 'plus annual bonus', 'annual reviews', '(annuale revisione)', '30 días de vacaciones al año']) {
+    assert.deepEqual(range(`€3.000 - €3.500 monthly\n€4.000 - €4.500, ${extra}`), [36000, 54000, 'EUR', 'year'], extra);
+    assert.deepEqual(range(`€3.000 - €3.500 monthly\n€4.000 - €4.500 ${extra}`), [36000, 54000, 'EUR', 'year'], extra);
+  }
+});
+
+test('a cadence label names the period of its figure', () => {
+  assert.deepEqual(range('Mensuel: €3.000 - €3.500 (soit €42.000 par an)'), [36000, 42000, 'EUR', 'year']);
+  assert.deepEqual(range('Monatlich brutto: €3.000 - €3.500, 60 Tage pro Jahr remote'), [36000, 42000, 'EUR', 'year']);
+  // A label that counts something else does not.
+  assert.deepEqual(range('Bonus jährlich: €3.000 - €3.500 per month'), [36000, 42000, 'EUR', 'year']);
+  assert.deepEqual(range('30 días al año: €3.000 - €3.500 per month'), [36000, 42000, 'EUR', 'year']);
+});
+
+test('a review phrase after the figure names no period', () => {
+  assert.deepEqual(range('€3.000 - €3.500 (annuale revisione), paid monthly'), [36000, 42000, 'EUR', 'year']);
+  assert.deepEqual(range('€3.000 - €3.500 annual review, paid monthly'), [36000, 42000, 'EUR', 'year']);
+});
+
+test('a period after a plus belongs to the next item', () => {
+  // "a day" made it a day rate: 11,700,000 a year.
+  for (const text of ['$45,000 + a day in lieu', '$45,000 + a week of training']) {
+    const pay = parseCompText(text);
+    assert.deepEqual([pay.min, pay.period, pay.statedPeriod], [45000, 'year', null], text);
+  }
+  // A plus set against the figure does not separate it from its period.
+  assert.equal(parseCompText('€3.000+ al mes').min, 36000);
+  assert.equal(parseCompText('€3.000+ brutto pro Monat').min, 36000);
+  // Nor does a spaced one when nothing but the period follows it.
+  assert.equal(parseCompText('€3.000 + al mes, paid weekly').min, 36000);
+  assert.equal(parseCompText('€45.000 + al año, paid monthly').min, 45000);
+});
+
+test('"pcm" follows a figure grouped with a space that has decimals, or with a thin space', () => {
+  for (const text of ['£10 000.50 pcm', '£10\u2009000 pcm']) {
+    assert.equal(compensationPeriod(text), 'monthly', JSON.stringify(text));
+    assert.deepEqual(extractJdComp(`Salary: ${text}`).annual, [], JSON.stringify(text));
+  }
+  assert.deepEqual(range('£10\u2009000 pcm'), [120000, 120000, 'GBP', 'year']);
+  assert.deepEqual(range('£10 000.50 pcm'), [120006, 120006, 'GBP', 'year']);
+});
