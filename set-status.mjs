@@ -119,11 +119,11 @@ import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
-import { extractTrackerReportNumbers, parseMarkdownLinks, soleMarkdownLink, resolveColumns, parseTrackerRow, normalizeTextKey, splitTrackerCells, trackerRowSeparator, trackerRowIdentity } from './tracker-parse.mjs';
+import { extractTrackerReportNumbers, parseMarkdownLinks, soleMarkdownLink, resolveColumns, parseTrackerRow, normalizeTextKey, splitTrackerCells, trackerRowSeparator, trackerRowIdentity, trackerRowPostingUrl } from './tracker-parse.mjs';
 import { roleFuzzyMatch } from './role-matcher.mjs';
 import { localToday } from './lib/local-today.mjs';
 import {
-  resolveTrackerPath, writeFileAtomic, loadCanonicalStates, resolveCanonicalState, stripStatusDecoration, statusTextAfterDate, statusDateInCell,
+  resolveTrackerPath, writeFileAtomic, loadCanonicalStates, resolveCanonicalState, stripStatusDecoration, statusTextAfterDate, stateTextAfterDate, statusDateInCell,
   prependNote, hasNoteEntry, normalizeCompany, cell, CLI_EXIT, makeCliFailWith, makeCliFailUsage, acquireTrackerLockForCli,
   appendLedgerRows, companiesMatchIgnoringCorporateForm,
 } from './tracker-utils.mjs';
@@ -177,6 +177,8 @@ const USAGE = `Usage: node set-status.mjs <tracker#|company> <state> [--note "..
   --expect-row HASH  Require the selected row, every cell but Status, to match this
                      hash (trackerRowIdentity in tracker-parse.mjs); checked under
                      the writer lock
+  --expect-posting-url URL  Require the row's posting (its URL cell, else its
+                     report's **URL:**) to be URL; checked under the writer lock
   --keep-status     Append a --note and preserve the status cell. Omit the state.
   --expect-status STATE  Require the row's current status to be STATE, unless it
                      is already <state>; checked under the writer lock
@@ -243,8 +245,8 @@ function renderStatesSection() {
 
 const rawArgs = process.argv.slice(2);
 const positional = [];
-const flags = { note: null, replaceNote: null, role: null, on: null, row: null, report: null, reportLink: null, source: null, force: false, dryRun: false, undo: false, keepStatus: false, repairStatusLog: false, repairFollowup: false, detachJdArchive: false, json: false, expectTracker: null, expectRow: null, expectStatus: null };
-const VALUE_FLAGS = { '--note': 'note', '--replace-note': 'replaceNote', '--role': 'role', '--on': 'on', '--row': 'row', '--report': 'report', '--report-link': 'reportLink', '--source': 'source', '--expect-tracker': 'expectTracker', '--expect-row': 'expectRow', '--expect-status': 'expectStatus' };
+const flags = { note: null, replaceNote: null, role: null, on: null, row: null, report: null, reportLink: null, source: null, force: false, dryRun: false, undo: false, keepStatus: false, repairStatusLog: false, repairFollowup: false, detachJdArchive: false, json: false, expectTracker: null, expectRow: null, expectStatus: null, expectPostingUrl: null };
+const VALUE_FLAGS = { '--note': 'note', '--replace-note': 'replaceNote', '--role': 'role', '--on': 'on', '--row': 'row', '--report': 'report', '--report-link': 'reportLink', '--source': 'source', '--expect-tracker': 'expectTracker', '--expect-row': 'expectRow', '--expect-status': 'expectStatus', '--expect-posting-url': 'expectPostingUrl' };
 
 /**
  * Is the caller asking for help, rather than passing "--help" as a VALUE?
@@ -724,8 +726,11 @@ const statusKey = value => resolveCanonicalState(stripStatusDecoration(value), s
 // The ledger takes a canonical state or "-", and a row with anything else is
 // dropped by its readers. A legacy cell (`Applied 2026-01-02`) is a known state
 // once its date is off; copied raw, the change was lost to the funnel and to
-// --undo. dedup-tracker.mjs logs its promotions the same way.
-const ledgerState = value => resolveCanonicalState(stripStatusDecoration(value), states) ?? '-';
+// --undo. dedup-tracker.mjs logs its promotions the same way. A second state
+// behind the date (`Evaluated 2026-12-01, Rejected`) is the one the row was in,
+// so that is what --undo must restore.
+const ledgerState = value => resolveCanonicalState(stateTextAfterDate(value), states)
+  ?? resolveCanonicalState(stripStatusDecoration(value), states) ?? '-';
 
 // The status log records text this command moved into Notes. A later
 // --repair-followup reads it back and leaves that entry out of the pin date.
@@ -826,9 +831,28 @@ if (flags.reportLink !== null && !resolveCanonicalState(stripStatusDecoration(ol
 if (flags.expectRow !== null && trackerRowIdentity(target) !== flags.expectRow) {
   failWith(EXIT_AMBIGUOUS, 'row-changed', `Tracker #${target.num} changed since review; review it again before retrying`);
 }
+// The row hash covers the report cell, not the report's text, and a row with no
+// URL cell has its posting only there. A liveness verdict is about one posting,
+// so re-read it here rather than trust a read made before the lock.
+if (flags.expectPostingUrl !== null
+    && trackerRowPostingUrl(target, join(DATA_ROOT, 'reports')) !== flags.expectPostingUrl) {
+  failWith(EXIT_AMBIGUOUS, 'posting-changed',
+    `Tracker #${target.num} no longer points at ${flags.expectPostingUrl}; review it again before retrying`);
+}
+// A hand edit can put a second state behind the date: `Evaluated 2026-12-01,
+// Rejected` strips to `Evaluated`, while the row's real state is the later one.
+// So a cell's effective state is what follows its date, when that names a state.
+// Both sides are read the same way, so the dashboard, which sends the displayed
+// cell, passes for an unchanged row.
+const effectiveState = value => resolveCanonicalState(stateTextAfterDate(value), states) ?? statusKey(value);
+// A retry is exempt only when it would change no state: the cell already leads
+// with the requested one and means it too. `Discarded 2026-12-01, Applied` is
+// Applied, so a stale discard must not land, and `Evaluated 2026-12-01,
+// Interview` would be rewritten and logged as a new move to Interview.
+const alreadyThere = statusKey(oldStatus) === newStatus && effectiveState(oldStatus) === newStatus;
 if (flags.expectStatus !== null
-    && (flags.keepStatus || statusKey(oldStatus) !== newStatus)
-    && statusKey(oldStatus) !== statusKey(flags.expectStatus)) {
+    && (flags.keepStatus || !alreadyThere)
+    && effectiveState(oldStatus) !== effectiveState(flags.expectStatus)) {
   failWith(EXIT_AMBIGUOUS, 'status-changed',
     `Tracker #${target.num} is now ${oldStatus}, not ${flags.expectStatus}; review it again before retrying`,
     { currentStatus: oldStatus });

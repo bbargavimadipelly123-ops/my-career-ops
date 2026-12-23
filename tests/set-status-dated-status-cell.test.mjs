@@ -101,3 +101,97 @@ test('--expect-status still refuses a dated cell in another state', t => {
   assert.match(r.stderr, /is now Applied 2026-08-03, not Evaluated/);
   assert.equal(statusCell(f), 'Applied 2026-08-03');
 });
+
+// A hand edit can put a second state behind the date. The cell strips to its
+// first state, so --expect-status alone would let a write through over a row
+// whose real state is terminal (the liveness mode hands this guard an approved
+// Discarded plan).
+test('--expect-status refuses a cell that names another state behind its date', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01, Rejected');
+  const r = setStatus(f, ['--row', '42', 'Discarded', '--json', '--expect-status', 'Evaluated']);
+  assert.ok(exitedNonZero(r), describeSpawn(r));
+  assert.match(r.stdout, /status-changed/);
+  assert.match(statusCell(f), /Rejected/, 'the row keeps its real state');
+});
+
+test('--expect-status still accepts a dated cell with a remark behind its date', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01 via referral');
+  const r = setStatus(f, ['--row', '42', 'Discarded', '--json', '--expect-status', 'Evaluated']);
+  assert.equal(r.status, 0, describeSpawn(r));
+  assert.equal(statusCell(f), 'Discarded');
+});
+
+// The Go dashboard sends the status it displayed as --expect-status, so an
+// unchanged row whose cell names a second state must pass with that same cell.
+test('--expect-status accepts the displayed cell of a row that names a second state, as the dashboard sends it', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01, Rejected');
+  const r = setStatus(f, ['--row', '42', 'Interview', '--json', '--expect-status', 'Evaluated 2026-12-01, Rejected']);
+  assert.equal(r.status, 0, describeSpawn(r));
+  assert.equal(statusCell(f), 'Interview');
+});
+
+for (const cell of [
+  'Evaluated 2026-12-01, Rejected on 2026-12-02',
+  'Evaluated 2026-12-01, Rejected (on 2026-12-02)',
+  'Evaluated 2026-12-01 on 2026-12-02, Rejected',
+]) {
+  test(`--expect-status refuses a second state with a joining "on": ${cell}`, t => {
+    const f = fixture(t, cell);
+    const r = setStatus(f, ['--row', '42', 'Discarded', '--json', '--expect-status', 'Evaluated']);
+    assert.ok(exitedNonZero(r), describeSpawn(r));
+    assert.match(r.stdout, /status-changed/);
+  });
+}
+
+// The retry exemption reads the same effective state: a row whose cell starts
+// with the requested status but names a later one has not been written yet.
+test('--expect-status refuses a stale discard over "Discarded <date>, Applied"', t => {
+  const f = fixture(t, 'Discarded 2026-12-01, Applied');
+  const r = setStatus(f, ['--row', '42', 'Discarded', '--json', '--expect-status', 'Evaluated']);
+  assert.ok(exitedNonZero(r), describeSpawn(r));
+  assert.match(r.stdout, /status-changed/);
+  assert.equal(statusCell(f), 'Discarded 2026-12-01, Applied');
+});
+
+test('--expect-status refuses a plain row when the expected cell named a later state', t => {
+  const f = fixture(t, 'Evaluated');
+  const r = setStatus(f, ['--row', '42', 'Discarded', '--json', '--expect-status', 'Evaluated 2026-12-01, Rejected']);
+  assert.ok(exitedNonZero(r), describeSpawn(r));
+  assert.match(r.stdout, /status-changed/);
+  assert.equal(statusCell(f), 'Evaluated');
+});
+
+test('--expect-status accepts the later state a cell names', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01, Rejected');
+  const r = setStatus(f, ['--row', '42', 'Interview', '--json', '--expect-status', 'Rejected']);
+  assert.equal(r.status, 0, describeSpawn(r));
+  assert.equal(statusCell(f), 'Interview');
+});
+
+test('--expect-status refuses a stale retry that would rewrite "Evaluated <date>, Interview"', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01, Interview');
+  const r = setStatus(f, ['--row', '42', 'Interview', '--json', '--expect-status', 'Offer']);
+  assert.ok(exitedNonZero(r), describeSpawn(r));
+  assert.match(r.stdout, /status-changed/);
+  assert.equal(statusCell(f), 'Evaluated 2026-12-01, Interview');
+});
+
+// The ledger's `from` is what --undo restores, so it has to be the state the
+// cell means, not the one it leads with.
+test('a move from "Evaluated <date>, Rejected" is logged from Rejected, and --undo restores it', t => {
+  const f = fixture(t, 'Evaluated 2026-12-01, Rejected');
+  const r = setStatus(f, ['--row', '42', 'Interview', '--json']);
+  assert.equal(r.status, 0, describeSpawn(r));
+  const undo = setStatus(f, ['--row', '42', '--undo', '--json']);
+  assert.equal(undo.status, 0, describeSpawn(undo));
+  assert.equal(statusCell(f), 'Rejected');
+});
+
+test('an undated cell has no later state, and is logged as the state it names', t => {
+  const f = fixture(t, 'Rejected');
+  const r = setStatus(f, ['--row', '42', 'Interview', '--json']);
+  assert.equal(r.status, 0, describeSpawn(r));
+  const undo = setStatus(f, ['--row', '42', '--undo', '--json']);
+  assert.equal(undo.status, 0, describeSpawn(undo));
+  assert.equal(statusCell(f), 'Rejected');
+});
