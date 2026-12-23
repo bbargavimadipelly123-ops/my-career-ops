@@ -1,0 +1,163 @@
+// tests/tracker-indented-rows-readers-batch.test.mjs — an indented tracker is a
+// tracker for every report reader, not just for verify-pipeline and close-stale.
+//
+// set-status and merge-tracker preserve an indented layout (#9269), and those
+// two readers were fixed for it. The report readers called parseTrackerRow
+// without the same allowance, so on the same file they saw no rows: a search
+// answered "no matches", the funnel reported nothing, closing-soon found no
+// deadlines, and the company history, calibration, hired-share, interview-term,
+// LinkedIn-join and pattern readers all read an empty tracker.
+//
+// Run: node --test tests/tracker-indented-rows-readers-batch.test.mjs
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { loadTrackerRows as calibrateRows } from '../calibrate.mjs';
+import { loadTrackerRows as companyHistoryRows } from '../company-history.mjs';
+import { trackerLivenessTargets } from '../liveness-core.mjs';
+import { computeClosingSoon } from '../closing-soon.mjs';
+import { hiredRows } from '../hired-share.mjs';
+import { classifyRows } from '../interview-jd-terms.mjs';
+import { parseTrackerTargets } from '../linkedin-join.mjs';
+
+const HEADER = '| # | Date | Company | Role | Score | Status | PDF | Report | Notes | URL |';
+const SEPARATOR = '|---|---|---|---|---|---|---|---|---|---|';
+const row = (n, company, role, status = 'Applied') =>
+  `| ${n} | 2026-12-0${n} | ${company} | ${role} | 4.2/5 | ${status} | yes | [${n}](reports/${n}-${company.toLowerCase()}.md) | note${n} | https://x.test/${n} |`;
+
+const flush = [HEADER, SEPARATOR, row(1, 'Acme', 'Eng'), row(2, 'Beta', 'Dev')].join('\n');
+const indented = flush.split('\n').map((line) => `  ${line}`).join('\n');
+
+const tmp = mkdtempSync(join(tmpdir(), 'co-indented-readers-'));
+
+test('calibrate reads the same rows from an indented tracker', () => {
+  const flushFile = join(tmp, 'flush.md');
+  const indentedFile = join(tmp, 'indented.md');
+  writeFileSync(flushFile, flush);
+  writeFileSync(indentedFile, indented);
+  const shape = (rows) => rows.map((r) => [r.num, r.company, r.score, r.status]);
+  assert.deepEqual(shape(calibrateRows(indentedFile)), shape(calibrateRows(flushFile)));
+  assert.equal(calibrateRows(indentedFile).length, 2);
+});
+
+test('company-history reads the same rows from an indented tracker', () => {
+  const shape = (root) => {
+    const { rows, loaded } = companyHistoryRows(root);
+    assert.equal(loaded, true);
+    return rows.map((r) => [r.num, r.company, r.role, r.status]);
+  };
+  const a = join(tmp, 'h-flush');
+  const b = join(tmp, 'h-indented');
+  mkdirSync(join(a, 'data'), { recursive: true });
+  mkdirSync(join(b, 'data'), { recursive: true });
+  writeFileSync(join(a, 'data', 'applications.md'), flush);
+  writeFileSync(join(b, 'data', 'applications.md'), indented);
+  assert.deepEqual(shape(b), shape(a));
+  assert.equal(shape(b).length, 2);
+});
+
+test('liveness targets see the same rows in an indented tracker', () => {
+  const count = (text) => {
+    const { targets, noUrl } = trackerLivenessTargets(text, { statuses: ['applied'] });
+    return targets.length + noUrl.length;
+  };
+  assert.equal(count(indented), count(flush));
+  assert.equal(count(indented), 2);
+});
+
+test('closing-soon checks the same rows in an indented tracker', () => {
+  const today = new Date('2026-12-05T00:00:00Z');
+  const checked = (md) => computeClosingSoon(md, { today, statuses: new Set(['applied']), jdsDir: null }).rowsChecked;
+  assert.equal(checked(indented), checked(flush));
+  assert.equal(checked(indented), 2);
+});
+
+test('hired-share reads the same hired rows from an indented tracker', () => {
+  const hiredFlush = [HEADER, SEPARATOR, row(1, 'Acme', 'Eng', 'Hired'), row(2, 'Beta', 'Dev', 'Hired')].join('\n');
+  const hiredIndented = hiredFlush.split('\n').map((line) => `  ${line}`).join('\n');
+  assert.deepEqual(
+    hiredRows(hiredIndented).map((r) => r.company),
+    hiredRows(hiredFlush).map((r) => r.company),
+  );
+  assert.equal(hiredRows(hiredIndented).length, 2);
+});
+
+test('interview-jd-terms classifies the same rows from an indented tracker', () => {
+  const nums = (content) => {
+    const { positives, baseline } = classifyRows(content);
+    return [...positives, ...baseline].map((e) => e.num).sort((a, b) => a - b);
+  };
+  assert.deepEqual(nums(indented), [1, 2]);
+  assert.deepEqual(nums(indented), nums(flush));
+});
+
+test('linkedin-join targets the same companies from an indented tracker', () => {
+  const companies = (content) => parseTrackerTargets(content).targets.map((t) => t.company).sort();
+  assert.deepEqual(companies(indented), ['Acme', 'Beta']);
+  assert.deepEqual(companies(indented), companies(flush));
+});
+
+test('analyze-patterns reads an indented tracker instead of reporting an empty one', () => {
+  // analyze-patterns resolves its tracker at import time, so this one runs as a
+  // child process against a fixture tracker rather than through an import.
+  const script = fileURLToPath(new URL('../analyze-patterns.mjs', import.meta.url));
+  const run = (trackerPath) => {
+    const res = spawnSync(process.execPath, [script, '--min-threshold', '1'], {
+      encoding: 'utf-8',
+      timeout: 60000,
+      env: { ...process.env, CAREER_OPS_TRACKER: trackerPath },
+    });
+    assert.equal(res.status, 0, `analyze-patterns exited ${res.status}: ${res.stderr}`);
+    return JSON.parse(res.stdout);
+  };
+
+  const flushFile = join(tmp, 'ap-flush.md');
+  const indentedFile = join(tmp, 'ap-indented.md');
+  writeFileSync(flushFile, flush);
+  writeFileSync(indentedFile, indented);
+
+  const flushResult = run(flushFile);
+  const indentedResult = run(indentedFile);
+
+  assert.notEqual(flushResult.noData, true, 'the flush tracker produced no applications');
+  assert.notEqual(indentedResult.noData, true, 'the indented tracker read as an empty tracker');
+  assert.deepEqual(
+    indentedResult.archetypeBreakdown ?? [],
+    flushResult.archetypeBreakdown ?? [],
+  );
+});
+
+test('cleanup', () => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+// check-jd-archive reads the tracker through three call sites, all of which took
+// the parser without the indentation allowance: a health check on an indented
+// tracker reported every application as having no archived JD, because it saw no
+// rows at all. This is a second reader from the batch, so the fix is asserted
+// beyond the first script that happened to get a case.
+test('check-jd-archive reads an indented tracker', async () => {
+  const { findUnarchivedApplications, mapTrackerCaptureLinks } = await import('../check-jd-archive.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'co-indented-jdarchive-'));
+  try {
+    const reports = join(root, 'reports');
+    const jds = join(root, 'jds');
+    mkdirSync(reports);
+    mkdirSync(jds);
+    const flushFile = join(root, 'flush.md');
+    const indentedFile = join(root, 'indented.md');
+    writeFileSync(flushFile, flush);
+    writeFileSync(indentedFile, indented);
+
+    const unarchived = (file) => findUnarchivedApplications(file, reports, jds).map((f) => [f.row, f.company]);
+    assert.deepEqual(unarchived(indentedFile), unarchived(flushFile));
+    assert.equal(unarchived(indentedFile).length, 2, 'both applications are read from an indented tracker');
+
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
